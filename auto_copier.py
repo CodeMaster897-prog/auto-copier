@@ -5,16 +5,19 @@ Automatically copies highlighted/selected text to the clipboard after it has
 been stable for 1.1 seconds, as long as the left mouse button isn't held down
 (user actively selecting) and the tool isn't paused from the tray.
 
-Detection: UI Automation only. Reads the focused control's TextPattern selection
-(works in browsers, Office, Notepad, most editors). Console/terminal windows
-are intentionally left alone — they don't expose selection text through UIA,
-and any Ctrl+C keystrokes would close or interrupt them.
+Detection order:
+  1. UI Automation (works in browsers, Office, editors that expose text)
+  2. Terminal host shortcut — when the foreground window is a terminal
+     (Windows Terminal, cmd, PowerShell — including Claude Code CLI running
+     inside one of them), send Ctrl+Shift+C (copy-only, never SIGINT) after
+     the dwell time and read the clipboard.
 
 System tray icon: Pause / Resume / Exit, plus a toast on every auto-copy.
 Registered to run at Windows startup via the HKCU Run key.
 """
 
 import ctypes
+import ctypes.wintypes
 import logging
 import os
 import sys
@@ -23,6 +26,8 @@ import time
 import traceback
 import winreg
 
+import pyautogui
+import pyperclip
 import uiautomation as auto
 from PIL import Image, ImageDraw
 import pystray
@@ -31,7 +36,15 @@ import pystray
 DWELL_SECONDS = 1.1      # copy after this long of a stable selection
 POLL_INTERVAL = 0.1      # check the selection this often
 COOLDOWN_SECONDS = 1.0   # wait this long after a copy before copying again
+TERM_SEND_THROTTLE = 2.0 # min seconds between terminal copy attempts
 APP_NAME = "AutoCopier"
+
+pyautogui.FAILSAFE = False
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+GW_OWNER = 4
 
 # ---- mutable state ----
 running = True
@@ -40,6 +53,10 @@ current_selection = None
 selection_stable_since = None
 last_copied = None
 last_copy_time = 0.0
+
+# terminal shortcut throttle
+last_term_window = None
+last_term_time = 0.0
 
 # ---- logging ----
 log_dir = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
@@ -55,13 +72,71 @@ def log(msg):
     logging.info(msg)
 
 
+def get_window_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value if n else ""
+
+
+def get_window_title(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value if n else ""
+
+
+def _is_terminal_window(hwnd):
+    cls = get_window_class(hwnd)
+    title = get_window_title(hwnd)
+    if cls == "Microsoft.WindowsTerminal":
+        return True
+    if cls == "ConsoleWindowClass":
+        return True
+    for kw in ("Command Prompt", "PowerShell", "Windows Terminal", "Windows PowerShell"):
+        if kw in title:
+            return True
+    return False
+
+
+def is_terminal_host():
+    """True when the foreground window is a terminal host or its owner.
+
+    Covers Windows Terminal, conhost (cmd / PowerShell), and any wrapper
+    window sitting in front (e.g. Claude Code CLI runs inside one of these).
+    """
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        if _is_terminal_window(hwnd):
+            return True
+        root = hwnd
+        for _ in range(5):
+            owner = user32.GetWindow(root, GW_OWNER)
+            if not owner:
+                break
+            root = owner
+        if _is_terminal_window(root):
+            return True
+    except Exception:
+        log("terminal detect error: " + traceback.format_exc())
+    return False
+
+
+def should_send_terminal(hwnd):
+    global last_term_window, last_term_time
+    now = time.time()
+    if hwnd == last_term_window and now - last_term_time < TERM_SEND_THROTTLE:
+        return False
+    last_term_window = hwnd
+    last_term_time = now
+    return True
+
+
 def is_mouse_pressed():
-    """True while the left mouse button is held down (actively selecting)."""
-    return (ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000) != 0
+    return (user32.GetAsyncKeyState(0x01) & 0x8000) != 0
 
 
 def _range_text(rng):
-    """Best-effort read of text from a UIA TextRange."""
     for attempt in (-1, None, 65535):
         try:
             if attempt is None:
@@ -73,7 +148,6 @@ def _range_text(rng):
 
 
 def get_selected_text_uia():
-    """Read the current selection via UI Automation."""
     try:
         ctrl = auto.GetFocusedControl()
         if ctrl is None:
@@ -100,13 +174,57 @@ def get_selected_text_uia():
         return None
 
 
+def _terminal_copy_shortcut():
+    """Send Ctrl+Shift+C to copy terminal selection to clipboard.
+
+    This is copy-only: unlike Ctrl+C it does not send SIGINT / close a
+    terminal session. Safe in Windows Terminal, cmd and PowerShell.
+    """
+    pyautogui.keyDown("ctrl")
+    pyautogui.keyDown("shift")
+    pyautogui.keyDown("c")
+    pyautogui.keyUp("c")
+    pyautogui.keyUp("shift")
+    pyautogui.keyUp("ctrl")
+    time.sleep(0.06)
+
+
 def get_selected_text():
-    return get_selected_text_uia()
+    """Return selected text, or None.
+
+    UI Automation first. If the foreground window is a terminal host and UIA
+    found nothing, send the terminal copy-only shortcut and read whatever
+    landed on the clipboard.
+    """
+    text = get_selected_text_uia()
+    if text is not None:
+        return text
+
+    if is_terminal_host():
+        hwnd = user32.GetForegroundWindow()
+        if hwnd and should_send_terminal(hwnd):
+            before = None
+            try:
+                before = pyperclip.paste()
+            except Exception:
+                pass
+            try:
+                _terminal_copy_shortcut()
+            except Exception:
+                log("terminal copy shortcut error: " + traceback.format_exc())
+                return None
+            after = None
+            try:
+                after = pyperclip.paste()
+            except Exception:
+                pass
+            if after is not None and after != before:
+                return after
+    return None
 
 
 def copy_to_clipboard(text):
     try:
-        import pyperclip
         pyperclip.copy(text)
     except Exception:
         log("clipboard write error: " + traceback.format_exc())
@@ -148,7 +266,6 @@ def build_menu():
 
 
 def enable_startup():
-    """Add a HKCU Run value so AutoCopier starts with Windows."""
     try:
         target = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -171,7 +288,6 @@ def main_loop(icon):
                 text = get_selected_text()
                 if text and text.strip():
                     if text != current_selection:
-                        # selection changed -> restart dwell timer
                         current_selection = text
                         selection_stable_since = now
                     elif (selection_stable_since is not None
@@ -190,7 +306,7 @@ def main_loop(icon):
                 else:
                     current_selection = None
                     selection_stable_since = None
-                    last_copied = None  # allow re-copy on next selection
+                    last_copied = None
             time.sleep(POLL_INTERVAL)
         except Exception:
             log("loop error: " + traceback.format_exc())
