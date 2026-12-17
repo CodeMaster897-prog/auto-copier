@@ -1,0 +1,14 @@
+# Auto Copier build / runtime artifacts
+build/
+dist/
+*.spec
+*.exe
+__pycache__/
+*.pyc
+*.log
+*.egg-info/
+*.db
+
+# OS
+Thumbs.db
+.DS_Store
