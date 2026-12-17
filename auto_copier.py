@@ -134,34 +134,48 @@ def should_send_terminal(hwnd):
 
 
 # ---- typing detection ----
-# Keys that indicate the user is actively typing/editing. While any of these
-# are held or recently pressed, we do nothing. Tool stays inactive for
-# INACTIVITY_SECONDS after the last keypress.
-TYPING_KEYS = {
-    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C,
-    0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
-    0x59, 0x5A,  # A-Z
-    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,  # 0-9
-    0x08, 0x09, 0x0D, 0x20, 0x01, 0x02,  # backspace, tab, enter, space, L/R ctrl
-    0x10,  # shift
-    0xA0, 0xA1, 0xA2, 0xA3,  # left/right shift, ctrl, alt
-    0x5A,  # windows key
-}
+# While the user is actively typing/editing (or did so within
+# INACTIVITY_SECONDS), AutoCopier does nothing. The 0.5 s window applies to
+# every app and every input method: mouse drag, double/triple click, and
+# keyboard selection (shift+arrow), not just clicking a button.
+#
+# Only content/editing keys block. Modifiers (shift/ctrl/alt/windows) are
+# NOT blocking, because holding shift to extend a selection via arrow keys
+# must not disable the tool. A quick press is caught via the low bit of
+# GetAsyncKeyState (pressed since last poll), and a held key via the high bit.
+CONTENT_KEYS = set()
+CONTENT_KEYS.update(range(0x41, 0x5B))          # A-Z
+CONTENT_KEYS.update(range(0x30, 0x3A))          # 0-9
+CONTENT_KEYS.update({0x20, 0x08, 0x09, 0x0D,    # space, backspace, tab, enter
+                     0x21, 0x22, 0x23, 0x24,    # pageup, pagedown, end, home
+                     0x25, 0x26, 0x27, 0x28,    # arrows
+                     0x2D, 0x2E})               # insert, delete
+# punctuation / OEM keys
+CONTENT_KEYS.update({0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0,
+                     0xDB, 0xDC, 0xDD, 0xDE, 0xAC, 0xAD, 0xAE, 0xAF})
 INACTIVITY_SECONDS = 0.5
 _last_key_time = None
 
 
-def _key_pressed_recently():
-    """True if a typing key was held/recently pressed."""
+def _content_key_active():
+    """True if a content/editing key is held or was pressed recently."""
     global _last_key_time
     now = time.time()
-    for code in TYPING_KEYS:
-        if (user32.GetAsyncKeyState(code) & 0x8000) != 0:
+    for code in CONTENT_KEYS:
+        state = user32.GetAsyncKeyState(code)
+        if (state & 0x8000) != 0:      # currently held
+            _last_key_time = now
+            return True
+        if (state & 0x0001) != 0:      # pressed since last poll
             _last_key_time = now
             return True
     if _last_key_time is not None and now - _last_key_time < INACTIVITY_SECONDS:
         return True
     return False
+
+
+def is_typing_active():
+    return _content_key_active()
 
 
 def _range_text(rng):
