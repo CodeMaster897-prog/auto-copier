@@ -1,8 +1,5 @@
-# Auto Copier build / runtime artifacts
+# Auto Copier build/runtime noise
 build/
-dist/
-*.spec
-*.exe
 __pycache__/
 *.pyc
 *.log
