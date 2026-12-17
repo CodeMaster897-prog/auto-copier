@@ -28,6 +28,7 @@ import winreg
 
 import pyautogui
 import pyperclip
+import pythoncom
 import uiautomation as auto
 from PIL import Image, ImageDraw
 import pystray
@@ -280,6 +281,11 @@ def enable_startup():
 
 def main_loop(icon):
     global running, current_selection, selection_stable_since, last_copied, last_copy_time
+    # UI Automation requires COM initialization on the thread that uses it.
+    try:
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
     log("started")
     while running:
         try:
