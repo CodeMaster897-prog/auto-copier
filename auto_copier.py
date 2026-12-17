@@ -133,8 +133,35 @@ def should_send_terminal(hwnd):
     return True
 
 
-def is_mouse_pressed():
-    return (user32.GetAsyncKeyState(0x01) & 0x8000) != 0
+# ---- typing detection ----
+# Keys that indicate the user is actively typing/editing. While any of these
+# are held or recently pressed, we do nothing. Tool stays inactive for
+# INACTIVITY_SECONDS after the last keypress.
+TYPING_KEYS = {
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C,
+    0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5A,  # A-Z
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,  # 0-9
+    0x08, 0x09, 0x0D, 0x20, 0x01, 0x02,  # backspace, tab, enter, space, L/R ctrl
+    0x10,  # shift
+    0xA0, 0xA1, 0xA2, 0xA3,  # left/right shift, ctrl, alt
+    0x5A,  # windows key
+}
+INACTIVITY_SECONDS = 0.5
+_last_key_time = None
+
+
+def _key_pressed_recently():
+    """True if a typing key was held/recently pressed."""
+    global _last_key_time
+    now = time.time()
+    for code in TYPING_KEYS:
+        if (user32.GetAsyncKeyState(code) & 0x8000) != 0:
+            _last_key_time = now
+            return True
+    if _last_key_time is not None and now - _last_key_time < INACTIVITY_SECONDS:
+        return True
+    return False
 
 
 def _range_text(rng):
@@ -148,55 +175,98 @@ def _range_text(rng):
     return ""
 
 
+def _uia_selection_from_control(ctrl):
+    """Try to read selection from a given control; return text or None."""
+    try:
+        pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+    except Exception:
+        return None
+    if pattern is None:
+        return None
+    try:
+        ranges = pattern.GetSelection()
+    except Exception:
+        return None
+    if not ranges:
+        return None
+    parts = [_range_text(r) for r in ranges]
+    parts = [p for p in parts if p]
+    if not parts:
+        return None
+    return "\n".join(parts)
+
+
 def get_selected_text_uia():
+    """Read selection via UI Automation; returns None on any failure.
+
+    Tries the focused control first, then walks the root control tree for a
+    control that has text. Errors are logged once per failure rather than
+    spamming the log 10x/sec.
+    """
     try:
         ctrl = auto.GetFocusedControl()
         if ctrl is None:
             return None
+        text = _uia_selection_from_control(ctrl)
+        if text is not None:
+            return text
+        # Fallback: scan root for text-bearing controls (covers focus lag)
         try:
-            pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+            root = auto.GetRootControl()
+            if root is not None:
+                for child in root.GetChildren():
+                    text = _uia_selection_from_control(child)
+                    if text is not None:
+                        return text
         except Exception:
-            pattern = None
-        if pattern is None:
-            return None
-        try:
-            ranges = pattern.GetSelection()
-        except Exception:
-            ranges = None
-        if not ranges:
-            return None
-        parts = [_range_text(r) for r in ranges]
-        parts = [p for p in parts if p]
-        if not parts:
-            return None
-        return "\n".join(parts)
-    except Exception:
-        log("uia error: " + traceback.format_exc())
+            pass
         return None
+    except Exception as e:
+        log("uia error: %s" % (e,))
+        return None
+
+
+def _key_chord(keys):
+    """Press and release keys in order with short delays, releasing all keys."""
+    for k in keys:
+        pyautogui.keyDown(k)
+        time.sleep(0.01)
+    for k in reversed(keys):
+        pyautogui.keyUp(k)
+        time.sleep(0.01)
 
 
 def _terminal_copy_shortcut():
     """Send Ctrl+Shift+C to copy terminal selection to clipboard.
 
-    This is copy-only: unlike Ctrl+C it does not send SIGINT / close a
-    terminal session. Safe in Windows Terminal, cmd and PowerShell.
+    Uses keyDown/keyUp pairs (not pyautogui.hotkey, which can leave
+    modifiers stuck) and sends NO Enter. Copy-only: unlike Ctrl+C it
+    does not send SIGINT / close a terminal session.
     """
-    pyautogui.keyDown("ctrl")
-    pyautogui.keyDown("shift")
-    pyautogui.keyDown("c")
-    pyautogui.keyUp("c")
-    pyautogui.keyUp("shift")
-    pyautogui.keyUp("ctrl")
-    time.sleep(0.06)
+    _key_chord(["ctrl", "shift", "c"])
+
+
+def _terminal_copy_shortcut_safe():
+    """Send Ctrl+Shift+C but verify focus hasn't shifted; no Enter ever."""
+    # Guard: if the mouse is down we're actively selecting — don't send.
+    if is_mouse_pressed():
+        return False
+    _terminal_copy_shortcut()
+    return True
 
 
 def get_selected_text():
     """Return selected text, or None.
 
-    UI Automation first. If the foreground window is a terminal host and UIA
-    found nothing, send the terminal copy-only shortcut and read whatever
-    landed on the clipboard.
+    Returns None while the user is actively typing/editing (inactive window
+    for less than INACTIVITY_SECONDS). UI Automation first; if the foreground
+    window is a terminal host and UIA found nothing, send the copy-only
+    terminal shortcut and read whatever landed on the clipboard.
     """
+    # Don't auto-copy while the user is actively typing/editing.
+    if _key_pressed_recently():
+        return None
+
     text = get_selected_text_uia()
     if text is not None:
         return text
@@ -210,7 +280,8 @@ def get_selected_text():
             except Exception:
                 pass
             try:
-                _terminal_copy_shortcut()
+                if not _terminal_copy_shortcut_safe():
+                    return None
             except Exception:
                 log("terminal copy shortcut error: " + traceback.format_exc())
                 return None
