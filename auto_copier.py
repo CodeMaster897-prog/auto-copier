@@ -7,13 +7,15 @@ been stable for 1.1 seconds, as long as the left mouse button isn't held down
 
 Detection order:
   1. UI Automation (works in browsers, Office, editors that expose text)
-  2. Synthetic Ctrl+C + read clipboard (fallback for almost any app)
+  2. Synthetic Ctrl+C + read clipboard (fallback for almost any app — throttled,
+     never used in console/terminal windows)
 
 System tray icon: Pause / Resume / Exit, plus a toast on every auto-copy.
 Registered to run at Windows startup via the HKCU Run key.
 """
 
 import ctypes
+import ctypes.wintypes
 import logging
 import os
 import sys
@@ -32,10 +34,14 @@ import pystray
 DWELL_SECONDS = 1.1      # copy after this long of a stable selection
 POLL_INTERVAL = 0.1      # check the selection this often
 COOLDOWN_SECONDS = 1.0   # wait this long after a copy before copying again
+CTRLC_THROTTLE = 2.0     # min seconds between Ctrl+C fallback attempts on one window
 APP_NAME = "AutoCopier"
 
 # pyautogui fail-safe would trip on accidental corner moves; disable for bg use
 pyautogui.FAILSAFE = False
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 
 # ---- mutable state ----
 running = True
@@ -44,6 +50,10 @@ current_selection = None
 selection_stable_since = None
 last_copied = None
 last_copy_time = 0.0
+
+# Ctrl+C fallback throttling state
+last_ctrlc_window = None
+last_ctrlc_time = 0.0
 
 # ---- logging ----
 log_dir = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
@@ -59,9 +69,39 @@ def log(msg):
     logging.info(msg)
 
 
+def get_foreground_window_class():
+    """Return the window class name of the foreground window (e.g. 'ConsoleWindowClass')."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def is_console_window():
+    """True when the foreground window is a classic console (cmd, PowerShell, etc.).
+
+    We never send Ctrl+C into these — UIA can't read terminal selection anyway,
+    and spamming Ctrl+C would interrupt running programs and wreck the clipboard.
+    """
+    return get_foreground_window_class() == "ConsoleWindowClass"
+
+
+def should_try_ctrlc(hwnd):
+    """Throttle the Ctrl+C fallback: at most once per CTRLC_THROTTLE seconds per window."""
+    global last_ctrlc_window, last_ctrlc_time
+    now = time.time()
+    if hwnd == last_ctrlc_window and now - last_ctrlc_time < CTRLC_THROTTLE:
+        return False
+    last_ctrlc_window = hwnd
+    last_ctrlc_time = now
+    return True
+
+
 def is_mouse_pressed():
     """True while the left mouse button is held down (actively selecting)."""
-    return (ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000) != 0
+    return (user32.GetAsyncKeyState(0x01) & 0x8000) != 0
 
 
 def _range_text(rng):
@@ -128,7 +168,18 @@ def get_selected_text_ctrlc():
 
 
 def get_selected_text():
-    return get_selected_text_uia() or get_selected_text_ctrlc()
+    """Return selected text, or None. Never spams Ctrl+C."""
+    text = get_selected_text_uia()
+    if text is not None:
+        return text
+    # UIA couldn't read anything. Only then consider the Ctrl+C fallback,
+    # throttled and never inside a console window.
+    if is_console_window():
+        return None
+    hwnd = user32.GetForegroundWindow()
+    if not should_try_ctrlc(hwnd):
+        return None
+    return get_selected_text_ctrlc()
 
 
 def copy_to_clipboard(text):
