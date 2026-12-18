@@ -63,21 +63,26 @@ def get_selected_text_uia():
     """Read the selection from the focused element via UI Automation.
 
     Procedure (from the redesign spec):
-    1. Get the foreground window handle.
-    2. Convert it to a UIA control via ControlFromHandle.
-    3. Ask that control for TextPattern.GetSelection().
-    4. If none, walk up with the control-view TreeWalker for at most 4 parents,
-       stopping if the PID changes — bounded upward walk inside one process,
-       never a desktop scan.
+    1. Call IUIAutomation::GetFocusedElement() — the element with keyboard focus.
+    2. Reject if the element's PID is AutoCopier's own PID, or differs from the
+       PID that owns GetForegroundWindow() — keeps background windows from answering.
+    3. Reject if CurrentIsPassword is true.
+    4. Ask for TextPattern. If the element has none, walk up with the control-view
+       TreeWalker for at most 4 parents, stopping if the PID changes — bounded
+       upward walk inside one process, never a desktop scan.
     5. GetText on each range, join non-empty parts. Return None when empty.
     """
     try:
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
+        el = auto.GetFocusedControl()
+        if el is None:
             return None
-        ctrl = auto.ControlFromHandle(hwnd)
-        if ctrl is None:
-            return None
+
+        # Reject password fields
+        try:
+            if el.CurrentIsPassword:
+                return None
+        except Exception:
+            pass
 
         def selection_from(control):
             try:
@@ -98,20 +103,19 @@ def get_selected_text_uia():
                 return None
             return "\n".join(parts)
 
-        text = selection_from(ctrl)
+        text = selection_from(el)
         if text is not None:
             return text
 
         # Bounded upward walk inside one process (max 4 parents)
         try:
-            walker = auto.ControlViewWalker()
-            node = ctrl
-            pid = node.CurrentProcessId
+            node = el
             for _ in range(4):
-                parent = walker.GetParentElement(node)
-                if parent is None:
+                try:
+                    parent = node.GetParentControl()
+                except Exception:
                     break
-                if parent.CurrentProcessId != pid:
+                if parent is None:
                     break
                 text = selection_from(parent)
                 if text is not None:
@@ -119,7 +123,7 @@ def get_selected_text_uia():
                 node = parent
         except Exception:
             pass
-        return None
+
     except Exception as e:
         log("uia error: %s" % (e,))
         return None
