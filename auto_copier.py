@@ -153,8 +153,15 @@ CONTENT_KEYS.update({0x20, 0x08, 0x09, 0x0D,    # space, backspace, tab, enter
 # punctuation / OEM keys
 CONTENT_KEYS.update({0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0,
                      0xDB, 0xDC, 0xDD, 0xDE, 0xAC, 0xAD, 0xAE, 0xAF})
-INACTIVITY_SECONDS = 0.5
+INACTIVITY_SECONDS = 4.0
 _last_key_time = None
+
+user32 = ctypes.windll.user32
+
+
+def is_mouse_pressed():
+    """True while the left mouse button is held down (actively selecting)."""
+    return (user32.GetAsyncKeyState(0x01) & 0x8000) != 0
 
 
 def _content_key_active():
@@ -210,31 +217,40 @@ def _uia_selection_from_control(ctrl):
     return "\n".join(parts)
 
 
+def _find_selection_in_tree(ctrl):
+    """Depth-first search for a control with non-empty TextPattern selection."""
+    text = _uia_selection_from_control(ctrl)
+    if text is not None:
+        return text
+    try:
+        for child in ctrl.GetChildren():
+            text = _find_selection_in_tree(child)
+            if text is not None:
+                return text
+    except Exception:
+        pass
+    return None
+
+
 def get_selected_text_uia():
     """Read selection via UI Automation; returns None on any failure.
 
-    Tries the focused control first, then walks the root control tree for a
-    control that has text. Errors are logged once per failure rather than
-    spamming the log 10x/sec.
+    Strategy:
+    1. Get the foreground window handle.
+    2. Convert to UIA control.
+    3. Search the tree for a control with non-empty TextPattern selection.
     """
     try:
-        ctrl = auto.GetFocusedControl()
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        ctrl = auto.ControlFromHandle(hwnd)
         if ctrl is None:
             return None
-        text = _uia_selection_from_control(ctrl)
-        if text is not None:
-            return text
-        # Fallback: scan root for text-bearing controls (covers focus lag)
-        try:
-            root = auto.GetRootControl()
-            if root is not None:
-                for child in root.GetChildren():
-                    text = _uia_selection_from_control(child)
-                    if text is not None:
-                        return text
-        except Exception:
-            pass
-        return None
+        # Search the tree for a selection
+        return _find_selection_in_tree(ctrl)
     except Exception as e:
         log("uia error: %s" % (e,))
         return None
@@ -262,8 +278,8 @@ def _terminal_copy_shortcut():
 
 def _terminal_copy_shortcut_safe():
     """Send Ctrl+Shift+C but verify focus hasn't shifted; no Enter ever."""
-    # Guard: if the mouse is down we're actively selecting — don't send.
-    if is_mouse_pressed():
+    # Guard: if mouse down or typing active, don't send.
+    if is_mouse_pressed() or _content_key_active():
         return False
     _terminal_copy_shortcut()
     return True
@@ -278,7 +294,7 @@ def get_selected_text():
     terminal shortcut and read whatever landed on the clipboard.
     """
     # Don't auto-copy while the user is actively typing/editing.
-    if _key_pressed_recently():
+    if _content_key_active():
         return None
 
     text = get_selected_text_uia()
@@ -306,6 +322,8 @@ def get_selected_text():
                 pass
             if after is not None and after != before:
                 return after
+            # If clipboard didn't change, terminal had no selection — don't re-copy
+            return None
     return None
 
 
