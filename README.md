@@ -1,13 +1,13 @@
 # Auto Copier
 
-Automatically copies highlighted/selected text to the clipboard after it has been stable for **1.1 seconds** — no hotkey required. Windows 11, single standalone `.exe`.
+Automatically copies highlighted/selected text to the clipboard after it has been stable for **0.5 seconds** — no hotkey required. Windows 11, single standalone `.exe`.
 
 > **v3 (current build): no keystrokes are ever sent.** The tool never presses `Ctrl+C`, `Ctrl+V`, or any other key. It only reads selected text through Windows UI Automation and writes the result to your clipboard.
 
 ## What it does
 
 - Polls for a selection in supported apps every 100 ms.
-- After **1.1 s** of a stable selection, copies that text to the clipboard.
+- After **0.5 s** of a stable selection, copies that text to the clipboard.
 - The timer restarts whenever the selection changes, so text you're still dragging/highlighting is never auto-copied.
 - Skips firing while the left mouse button is held (actively selecting).
 - Waits **1 s** after a copy before copying again (prevents re-copying).
@@ -47,7 +47,7 @@ On launch it registers itself in `HKCU\Software\Microsoft\Windows\CurrentVersion
 
 1. If an older AutoCopier is running, exit it (tray → Exit) so only one instance runs.
 2. Double-click `AutoCopier.exe` (desktop copy or `dist/AutoCopier.exe`).
-3. In a supported app, select text; after ~1.1 s it copies to the clipboard; paste with Ctrl+V.
+3. In a supported app, select text; after ~0.5 s it copies to the clipboard; paste with Ctrl+V.
 4. In a terminal/CLI, copy/paste manually.
 
 Troubleshooting:
@@ -90,4 +90,5 @@ No `Ctrl+C`/SIGINT-style keys will be used, since those can interrupt or close p
 
 ## Changelog
 
+- **v3.1:** 0.5s dwell; terminal process name + output pattern filtering; persistent dedupe across focus changes; UIA-only read path with bounded parent walk.
 - **v3:** removed all Ctrl+C/keystroke injection; UI Automation only; terminals/CLI untouched; README expanded; built exe included.
