@@ -2,7 +2,7 @@
 Auto Copier
 -----------
 Automatically copies highlighted/selected text to the clipboard after it has
-been stable for 1.1 seconds, as long as the left mouse button isn't held down
+been stable for 0.5 seconds, as long as the left mouse button isn't held down
 (user actively selecting) and the tool isn't paused from the tray.
 
 Detection: UI Automation only — reads the focused element's TextPattern
@@ -17,11 +17,15 @@ import ctypes
 import ctypes.wintypes
 import logging
 import os
+import re
 import sys
 import threading
 import time
 import traceback
 import winreg
+
+# psapi for GetProcessImageFileNameW
+ctypes.windll.LoadLibrary("psapi.dll")
 
 import pyperclip
 import pythoncom
@@ -30,10 +34,40 @@ from PIL import Image, ImageDraw
 import pystray
 
 # ---- configuration (from spec) ----
-DWELL_SECONDS = 1.1      # copy after this long of a stable selection
+DWELL_SECONDS = 0.5      # copy after this long of a stable selection
 POLL_INTERVAL = 0.1      # check the selection this often
 COOLDOWN_SECONDS = 1.0   # wait this long after a copy before copying again
 APP_NAME = "AutoCopier"
+
+# Terminal process names to skip (they report full buffer as "selection")
+TERMINAL_PROCESSES = {
+    "wt.exe", "windows terminal",
+    "cmd.exe", "powershell.exe", "pwsh.exe",
+    "conhost.exe", "terminal.exe",
+    "mintty.exe", "bash.exe", "zsh.exe", "fish.exe",
+}
+
+# Terminal prompt patterns to reject (if selection looks like terminal output)
+TERMINAL_PATTERNS = [
+    r"^\s*PS\s+C:\\",           # PowerShell prompt
+    r"^\s*C:\\.*[>#]\s*$",      # cmd prompt
+    r"^\s*\$ ",                  # bash/zsh prompt
+    r"^\s*# ",                   # root prompt
+    r"^\[.*\]\s*$",              # [user@host] prompt
+    r"^ping\s+",                 # ping command
+    r"^PING\s+",                 # ping output
+    r"^\s*\d+\s+bytes\s+from",   # ping reply
+    r"^\s*Reply\s+from",         # ping reply
+    r"^\s*Packets:\s+",          # ping stats
+    r"^\s*Approximate\s+",       # ping stats
+]
+
+def is_terminal_output(text):
+    """Return True if text looks like terminal output/prompt."""
+    for pattern in TERMINAL_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE | re.MULTILINE):
+            return True
+    return False
 
 user32 = ctypes.windll.user32
 
@@ -76,6 +110,22 @@ def get_selected_text_uia():
         el = auto.GetFocusedControl()
         if el is None:
             return None
+
+        # Get process info
+        try:
+            fg_pid = auto.GetForegroundProcessId()
+            el_pid = el.ProcessId
+            # Skip terminal processes entirely — they report full buffer as selection
+            proc_name = ctypes.windll.psapi.GetProcessImageFileNameW(ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, el_pid))
+            if proc_name:
+                proc_name = os.path.basename(proc_name).lower()
+                if proc_name in TERMINAL_PROCESSES:
+                    return None
+            # Skip if element is in background process
+            if el_pid != fg_pid:
+                return None
+        except Exception:
+            pass
 
         # Reject password fields
         try:
@@ -152,7 +202,10 @@ def get_selected_text():
     if _content_key_active():
         return None
 
-    return get_selected_text_uia()
+    text = get_selected_text_uia()
+    if text and is_terminal_output(text):
+        return None
+    return text
 
 
 def copy_to_clipboard(text):
