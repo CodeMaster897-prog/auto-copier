@@ -115,12 +115,16 @@ def get_selected_text_uia():
         try:
             fg_pid = auto.GetForegroundProcessId()
             el_pid = el.ProcessId
-            # Skip terminal processes entirely — they report full buffer as selection
-            proc_name = ctypes.windll.psapi.GetProcessImageFileNameW(ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, el_pid))
-            if proc_name:
-                proc_name = os.path.basename(proc_name).lower()
-                if proc_name in TERMINAL_PROCESSES:
-                    return None
+            h_proc = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, el_pid)
+            if h_proc:
+                try:
+                    proc_name = ctypes.windll.psapi.GetProcessImageFileNameW(h_proc)
+                    if proc_name:
+                        proc_name = os.path.basename(proc_name).lower()
+                        if proc_name in TERMINAL_PROCESSES:
+                            return None
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h_proc)
             # Skip if element is in background process
             if el_pid != fg_pid:
                 return None
