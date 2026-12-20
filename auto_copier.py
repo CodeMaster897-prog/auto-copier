@@ -15,6 +15,17 @@ Registered to run at Windows startup via the HKCU Run key.
 
 import ctypes
 import ctypes.wintypes
+
+# Single‑instance guard – ensure only one AutoCopier runs
+try:
+    import win32event, win32api, winerror
+    mutex = win32event.CreateMutex(None, False, "Global\\AutoCopierMutex")
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        # Another instance is running; exit silently
+        sys.exit(0)
+except Exception:
+    # If pywin32 not available, ignore – not fatal
+    pass
 import logging
 import os
 import re
