@@ -45,7 +45,7 @@ from PIL import Image, ImageDraw
 import pystray
 
 # ---- configuration (from spec) ----
-DWELL_SECONDS = 0.5      # copy after this long of a stable selection
+DWELL_SECONDS = 0.3      # copy after this long of a stable selection
 POLL_INTERVAL = 0.1      # check the selection this often
 COOLDOWN_SECONDS = 1.0   # wait this long after a copy before copying again
 APP_NAME = "AutoCopier"
